@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1d3028">
+  <title>{{ title }}</title>
+  <link rel="stylesheet" href="/static/coach.css">
+</head>
+<body data-lesson="{{ slug }}">
+  <a class="skip-link sr-only" href="#workspace">Skip to workspace</a>
+  <div class="shell">
+    <aside class="rail">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">W</div>
+        <div><div class="brand-name">Writing Coach</div><div class="brand-note">IELTS · BAND 6–8</div></div>
+      </div>
+      <nav aria-label="Practice steps">
+        <p class="rail-label">Your practice</p>
+        <ol class="steps" id="steps"></ol>
+      </nav>
+      <div class="rail-progress" id="rail-progress"></div>
+    </aside>
+    <div>
+      <header class="topbar">
+        <div class="breadcrumb"><span>Practice</span><b aria-hidden="true">/</b> IELTS Task 2</div>
+        <div class="top-actions">
+          <span class="demo" id="feedback-mode" hidden></span>
+          <button class="link-button restart" type="button" data-action="open-reset"><span class="pace-icon" aria-hidden="true">↻</span>Restart</button>
+        </div>
+      </header>
+      <div id="request-error" class="request-error" role="alert" hidden></div>
+      <div id="request-status" class="request-status" role="status" hidden></div>
+      <main id="workspace" tabindex="-1"><p role="status">Loading your writing session…</p></main>
+    </div>
+  </div>
+  <dialog id="reset-dialog" aria-labelledby="reset-title">
+    <h2 id="reset-title">Restart the demo?</h2>
+    <p>This clears this practice session and reloads the public transport example.</p>
+    <form method="dialog" class="button-row end">
+      <button class="button" autofocus>Keep working</button>
+      <button class="button primary" type="button" data-action="reset">Restart demo</button>
+    </form>
+  </dialog>
+
+  <script type="module" src="/static/coach.mjs"></script>
+</body>
+</html>
