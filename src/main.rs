@@ -144,12 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sqlx::migrate!().run(&pool).await?;
 
     let lesson: Lesson = serde_json::from_str(include_str!("../content/writing-coach.json"))?;
-    sqlx::query("INSERT INTO lessons (slug, title, content) VALUES ($1, $2, $3) ON CONFLICT (slug) DO NOTHING")
-        .bind(LESSON_SLUG)
-        .bind(LESSON_TITLE)
-        .bind(DbJson(lesson))
-        .execute(&pool)
-        .await?;
+    upsert_lesson(&pool, LESSON_SLUG, LESSON_TITLE, &lesson).await?;
 
     let app = Router::new()
         .route("/", get(home))
@@ -177,6 +172,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listener.local_addr()?
     );
     axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn upsert_lesson(
+    pool: &PgPool,
+    slug: &str,
+    title: &str,
+    lesson: &Lesson,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO lessons (slug, title, content) VALUES ($1, $2, $3) ON CONFLICT (slug) DO UPDATE SET title = EXCLUDED.title, content = EXCLUDED.content")
+        .bind(slug)
+        .bind(title)
+        .bind(DbJson(lesson))
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -657,6 +667,63 @@ mod tests {
         sqlx::query("DELETE FROM practice_sessions WHERE id = $1 AND lesson_slug = $2")
             .bind(id)
             .bind(LESSON_SLUG)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Writing Coach development database"]
+    async fn upserting_lesson_updates_content_without_changing_session() {
+        let pool = PgPoolOptions::new()
+            .connect(&env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let slug = format!("test-{}", Uuid::new_v4());
+        let mut lesson: Lesson =
+            serde_json::from_str(include_str!("../content/writing-coach.json")).unwrap();
+        upsert_lesson(&pool, &slug, "First title", &lesson)
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let practice = Practice::new(&lesson);
+        sqlx::query("INSERT INTO practice_sessions (id, lesson_slug, version, state) VALUES ($1, $2, 7, $3)")
+            .bind(id).bind(&slug).bind(DbJson(&practice)).execute(&pool).await.unwrap();
+        lesson.original_prompt = "Updated content".into();
+        upsert_lesson(&pool, &slug, "New title", &lesson)
+            .await
+            .unwrap();
+        let title: String = sqlx::query_scalar("SELECT title FROM lessons WHERE slug = $1")
+            .bind(&slug)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(title, "New title");
+        assert_eq!(
+            read_lesson(&pool, &slug).await.unwrap().original_prompt,
+            "Updated content"
+        );
+        let (version, DbJson(saved)): (i64, DbJson<Practice>) = sqlx::query_as(
+            "SELECT version, state FROM practice_sessions WHERE id = $1 AND lesson_slug = $2",
+        )
+        .bind(id)
+        .bind(&slug)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(version, 7);
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            serde_json::to_value(practice).unwrap()
+        );
+        sqlx::query("DELETE FROM practice_sessions WHERE id = $1 AND lesson_slug = $2")
+            .bind(id)
+            .bind(&slug)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM lessons WHERE slug = $1")
+            .bind(&slug)
             .execute(&pool)
             .await
             .unwrap();
