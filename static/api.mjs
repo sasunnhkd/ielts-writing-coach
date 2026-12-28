@@ -62,3 +62,79 @@ export async function confirmDiscard(dialog, message) {
     dialog.showModal();
   });
 }
+
+const draftFields = ['prompt', 'essay', 'revision', 'freshDraft'];
+
+export function draftValues(state) {
+  return Object.fromEntries(draftFields.map(field => [field, state[field]]));
+}
+
+// Keep only edited fields, not unrelated values from a stale tab.
+// A successful request in one tab must not erase another tab's recovery copy.
+export function createDraftRecovery(storage, key, owner) {
+  function read() {
+    try {
+      const raw = storage.getItem(key);
+      const record = JSON.parse(raw);
+      if (!record || typeof record.owner !== 'string' || !record.edits) return null;
+      return { raw, owner: record.owner, edits: Object.fromEntries(
+        draftFields.filter(field => typeof record.edits[field] === 'string').map(field => [field, record.edits[field]])
+      ) };
+    } catch {
+      return null;
+    }
+  }
+
+  function clear(record) {
+    try {
+      if (record && storage.getItem(key) === record.raw) storage.removeItem(key);
+    } catch {
+      // Browser storage may be disabled.
+    }
+  }
+
+  return {
+    remember(current, saved) {
+      const edits = Object.fromEntries(draftFields
+        .filter(field => typeof current[field] === 'string' && current[field] !== saved[field])
+        .map(field => [field, current[field]]));
+      if (!Object.keys(edits).length) return false;
+      try {
+        storage.setItem(key, JSON.stringify({ owner, edits }));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    pending(server) {
+      const record = read();
+      if (!record) return null;
+      const edits = Object.fromEntries(Object.entries(record.edits).filter(([field, text]) => text !== server[field]));
+      if (!Object.keys(edits).length) {
+        clear(record);
+        return null;
+      }
+      return { ...record, edits };
+    },
+    clear,
+    clearOwned() {
+      const record = read();
+      if (record?.owner === owner) clear(record);
+    },
+    reset() {
+      try { storage.removeItem(key); } catch { /* Storage is optional. */ }
+    },
+  };
+}
+
+export function restoreDrafts(recovery, server, confirm) {
+  const record = recovery.pending(server);
+  if (!record) return Promise.resolve(null);
+  return Promise.resolve(confirm(record.edits)).then(accepted => {
+    if (!accepted) {
+      recovery.clear(record);
+      return null;
+    }
+    return { record, drafts: { ...draftValues(server), ...record.edits } };
+  });
+}

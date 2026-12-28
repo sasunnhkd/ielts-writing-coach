@@ -1,4 +1,4 @@
-import { openCoach, originalDiscardMessage, revisionDiscardMessage, confirmDiscard } from './api.mjs';
+import { openCoach, originalDiscardMessage, revisionDiscardMessage, confirmDiscard, draftValues, createDraftRecovery, restoreDrafts } from './api.mjs';
 
 const screens = [
   { nav: 'Write essay', title: 'Write your essay', intro: 'Respond to the Task 2 prompt below or explore with the sample essay.' },
@@ -20,6 +20,7 @@ const workspace = document.getElementById('workspace');
 const navigation = document.getElementById('steps');
 const resetDialog = document.getElementById('reset-dialog');
 const discardDialog = document.getElementById('discard-dialog');
+const recoveryDialog = document.getElementById('recovery-dialog');
 const requestError = document.getElementById('request-error');
 const requestStatus = document.getElementById('request-status');
 let state;
@@ -29,6 +30,9 @@ let busy = false;
 let draftStatus = 'Saved to your session';
 let draftTimeout;
 let draftGeneration = 0;
+let savedDrafts;
+let recovery;
+
 
 function newTimer() {
   return { remaining: fortyMinutes, deadline: null };
@@ -84,14 +88,20 @@ function saveDrafts() {
 
 async function sendDrafts(generation) {
   draftTimeout = undefined;
-  const { prompt, essay, revision, freshDraft } = state;
+  const drafts = draftValues(state);
   try {
-    await sendAction('save_drafts', { drafts: { prompt, essay, revision, freshDraft } });
-    if (generation === draftGeneration) setDraftStatus('Saved to your session');
-  } catch (error) {
+    const session = await sendAction('save_drafts', { drafts });
+    savedDrafts = draftValues(session.state);
     if (generation === draftGeneration) {
-      setDraftStatus('Draft save failed');
-      displayError(error.message);
+      recovery.clearOwned();
+      setDraftStatus('Saved to your session');
+    }
+  } catch (error) {
+    // The state may have newer keystrokes than this request.
+    const kept = recovery.remember(draftValues(state), savedDrafts);
+    if (generation === draftGeneration) {
+      setDraftStatus(kept ? 'Draft kept on this device' : 'Draft save failed');
+      displayError(kept ? `${error.message} Your unsaved text is kept on this device for recovery.` : error.message);
     }
   }
 }
@@ -121,9 +131,13 @@ async function changeSession(action, payload, onSuccess, errorId) {
   try {
     const session = await sendAction(action, payload);
     Object.assign(state, session.state, { reviewDueOn: session.reviewDueOn, liveFeedback: session.liveFeedback });
+    savedDrafts = draftValues(session.state);
+    if (action === 'reset') recovery.reset();
+    else recovery.clearOwned();
     setDraftStatus('Saved to your session');
     onSuccess();
   } catch (error) {
+    if (action === 'save_drafts') recovery.remember(draftValues(state), savedDrafts);
     setDraftStatus(assessing ? 'Feedback unavailable' : 'Could not save');
     if (errorId) showError(errorId, error.message);
     else displayError(error.message);
@@ -605,7 +619,25 @@ try {
   lesson = connection.lesson;
   sendAction = connection.send;
   state = { ...connection.session.state, ...loadInterface(connection.session), reviewDueOn: connection.session.reviewDueOn, liveFeedback: connection.session.liveFeedback };
+  savedDrafts = draftValues(connection.session.state);
+  let storage;
+  try { storage = localStorage; } catch { /* Storage is optional. */ }
+  recovery = createDraftRecovery(storage, `writing-coach-unsaved:${lessonSlug}`, `${Date.now()}:${Math.random()}`);
   render();
+  const names = { prompt: 'prompt', essay: 'original essay', revision: 'revision', freshDraft: 'fresh draft' };
+  const restored = await restoreDrafts(recovery, savedDrafts, edits => confirmDiscard(
+    recoveryDialog,
+    `This device has unsaved text for: ${Object.keys(edits).map(field => names[field]).join(', ')}. Restore it in place of the corresponding saved text?`
+  ));
+  if (restored) {
+    Object.assign(state, restored.drafts);
+    render();
+    // Saving is explicitly approved. A second conflict must retain the restored text.
+    await changeSession('save_drafts', { drafts: restored.drafts }, () => {
+      recovery.clear(restored.record);
+      render();
+    });
+  }
   refreshTimers();
   setInterval(refreshTimers, 250);
 } catch (error) {
