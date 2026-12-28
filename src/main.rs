@@ -76,7 +76,7 @@ impl From<GradeError> for ApiError {
             GradeError::Busy | GradeError::Provider(StatusCode::TOO_MANY_REQUESTS) => (StatusCode::TOO_MANY_REQUESTS, "Essay feedback is busy. Try again shortly."),
             GradeError::Timeout => (StatusCode::GATEWAY_TIMEOUT, "Essay feedback timed out. Try again."),
             GradeError::Refused => (StatusCode::UNPROCESSABLE_ENTITY, "The feedback service could not assess this essay. Review the submitted prompt and text before trying again."),
-            GradeError::InvalidResponse => (StatusCode::BAD_GATEWAY, "The feedback service did not return a usable assessment. Try again."),
+            GradeError::InvalidResponse | GradeError::UnmatchedQuote => (StatusCode::BAD_GATEWAY, "The feedback service did not return a usable assessment. Try again."),
             GradeError::Provider(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => (StatusCode::SERVICE_UNAVAILABLE, "Essay feedback is unavailable. Check the server's OpenAI credentials and model access."),
             GradeError::Unavailable | GradeError::Provider(_) => (StatusCode::BAD_GATEWAY, "The essay feedback service is unavailable. Try again shortly."),
         };

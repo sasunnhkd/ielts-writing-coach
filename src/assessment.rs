@@ -77,6 +77,7 @@ pub enum GradeError {
     Provider(StatusCode),
     Refused,
     InvalidResponse,
+    UnmatchedQuote,
 }
 
 impl Grader {
@@ -128,25 +129,41 @@ impl Grader {
             "paragraphs": paragraphs.iter().enumerate().map(|(index, text)| json!({"number": index + 1, "text": text})).collect::<Vec<_>>(),
             "required_revision_paragraph": fixed_paragraph,
         });
-        let response = self.http.post(&self.endpoint).bearer_auth(&self.key).json(&json!({
+        let body = json!({
             "model": self.model,
             "instructions": RUBRIC,
             "input": learner_data.to_string(),
             "store": false,
             "max_output_tokens": 2500,
             "text": {"format": {"type": "json_schema", "name": "ielts_task_2_feedback", "strict": true, "schema": schema()}},
-        })).send().await.map_err(transport_error)?;
-        if !response.status().is_success() {
-            return Err(GradeError::Provider(response.status()));
-        }
-        let value: Value = response.json().await.map_err(|error| {
-            if error.is_decode() {
-                GradeError::InvalidResponse
-            } else {
-                transport_error(error)
+        });
+        // Only an unmatched quotation warrants a second paid request.
+        for attempt in 0..2 {
+            let response = self
+                .http
+                .post(&self.endpoint)
+                .bearer_auth(&self.key)
+                .json(&body)
+                .send()
+                .await
+                .map_err(transport_error)?;
+            if !response.status().is_success() {
+                return Err(GradeError::Provider(response.status()));
             }
-        })?;
-        parse_assessment(&value, paragraphs, fixed_paragraph)
+            let value: Value = response.json().await.map_err(|error| {
+                if error.is_decode() {
+                    GradeError::InvalidResponse
+                } else {
+                    transport_error(error)
+                }
+            })?;
+            match parse_assessment(&value, paragraphs, fixed_paragraph) {
+                Err(GradeError::UnmatchedQuote) if attempt == 0 => continue,
+                Err(GradeError::UnmatchedQuote) => return Err(GradeError::InvalidResponse),
+                result => return result,
+            }
+        }
+        Err(GradeError::InvalidResponse)
     }
 }
 
@@ -214,7 +231,7 @@ fn parse_assessment(
             }
         }
     }
-    let assessment: Assessment =
+    let mut assessment: Assessment =
         serde_json::from_str(&text).map_err(|_| GradeError::InvalidResponse)?;
     let scores = [
         &assessment.task_response,
@@ -233,7 +250,6 @@ fn parse_assessment(
         .any(|score| score.band > 9 || !valid_text(&score.explanation, 800))
         || fixed_paragraph.is_some_and(|fixed| fixed != revision.paragraph)
         || !valid_text(&revision.quote, 400)
-        || !paragraph.contains(revision.quote.as_str())
         || !valid_text(&revision.title, 140)
         || ![
             &revision.why,
@@ -246,7 +262,50 @@ fn parse_assessment(
     {
         return Err(GradeError::InvalidResponse);
     }
+    assessment.revision.quote = matching_quote(paragraph, &revision.quote)
+        .ok_or(GradeError::UnmatchedQuote)?
+        .into();
     Ok(assessment)
+}
+
+// Each canonical character retains the byte range of its original text.
+fn canonical_chars(text: &str) -> Vec<(char, usize, usize)> {
+    let mut chars: Vec<(char, usize, usize)> = Vec::new();
+    for (start, character) in text.char_indices() {
+        let end = start + character.len_utf8();
+        let canonical = match character {
+            '‘' | '’' | '‚' | '‛' => '\'',
+            '“' | '”' | '„' | '‟' => '"',
+            '‐' | '‑' | '‒' | '–' | '—' | '―' | '−' => '-',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if canonical == ' ' {
+            if let Some(last) = chars.last_mut().filter(|last| last.0 == ' ') {
+                last.2 = end;
+                continue;
+            }
+        }
+        chars.push((canonical, start, end));
+    }
+    chars
+}
+
+fn matching_quote<'a>(paragraph: &'a str, quote: &str) -> Option<&'a str> {
+    if quote.is_empty() {
+        return None;
+    }
+    if let Some(start) = paragraph.find(quote) {
+        return Some(&paragraph[start..start + quote.len()]);
+    }
+    let source = canonical_chars(paragraph);
+    let needle = canonical_chars(quote);
+    source.windows(needle.len()).find_map(|span| {
+        span.iter()
+            .zip(&needle)
+            .all(|(a, b)| a.0 == b.0)
+            .then(|| &paragraph[span[0].1..span[span.len() - 1].2])
+    })
 }
 
 fn valid_text(text: &str, limit: usize) -> bool {
@@ -360,5 +419,69 @@ pub(crate) mod tests {
             parse_assessment(&json!({"status": "incomplete"}), &["Essay text."], None),
             Err(GradeError::InvalidResponse)
         ));
+    }
+    #[test]
+    fn normalizes_quotes_dashes_and_whitespace_but_saves_original_bytes() {
+        let paragraph = "Élan: I don’t agree—“yet” with\n  evidence.";
+        let feedback = fixture(1, "I don't agree-\"yet\" with evidence");
+        let assessment = parse_assessment(&envelope(&feedback), &[paragraph], None).unwrap();
+        assert_eq!(
+            assessment.revision.quote,
+            "I don’t agree—“yet” with\n  evidence"
+        );
+        assert!(paragraph.contains(&assessment.revision.quote));
+        assert_eq!(matching_quote("don’t and don't", "don't"), Some("don't"));
+        assert_eq!(
+            matching_quote(paragraph, "I don't agree with evidence"),
+            None
+        );
+    }
+
+    async fn grader_with_quotes(
+        quotes: Vec<&'static str>,
+    ) -> (Grader, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let handler = move || {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            let quote = quotes[index];
+            async move { Json(envelope(&fixture(1, quote))) }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/v1/responses", post(handler)),
+            )
+            .await
+            .unwrap();
+        });
+        (
+            Grader::new(&endpoint, "test-key".into(), DEFAULT_MODEL.into()).unwrap(),
+            calls,
+        )
+    }
+
+    #[tokio::test]
+    async fn retries_only_unmatched_quotes_once() {
+        use std::sync::atomic::Ordering;
+        let paragraphs = ["I don’t agree."];
+        let (grader, calls) = grader_with_quotes(vec!["I don't agree."]).await;
+        let result = grader.assess("Discuss.", &paragraphs, None).await.unwrap();
+        assert_eq!(result.revision.quote, paragraphs[0]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let (grader, calls) = grader_with_quotes(vec!["invented", "I don't agree."]).await;
+        assert!(grader.assess("Discuss.", &paragraphs, None).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let (grader, calls) = grader_with_quotes(vec!["invented", "still invented"]).await;
+        assert!(matches!(
+            grader.assess("Discuss.", &paragraphs, None).await,
+            Err(GradeError::InvalidResponse)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
