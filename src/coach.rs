@@ -331,8 +331,15 @@ fn checked_essay(essay: &str) -> Result<String, String> {
 
 pub fn essay_paragraphs(essay: &str) -> impl Iterator<Item = &str> {
     static PARAGRAPHS: OnceLock<Regex> = OnceLock::new();
-    PARAGRAPHS
-        .get_or_init(|| Regex::new(r"\n[^\S\n]*\n").expect("paragraph pattern"))
+    static LINES: OnceLock<Regex> = OnceLock::new();
+    let blank_lines =
+        PARAGRAPHS.get_or_init(|| Regex::new(r"\n[^\S\n]*\n").expect("paragraph pattern"));
+    let separator = if blank_lines.is_match(essay) {
+        blank_lines
+    } else {
+        LINES.get_or_init(|| Regex::new(r"\n").expect("line pattern"))
+    };
+    separator
         .split(essay)
         .map(str::trim)
         .filter(|paragraph| !paragraph.is_empty())
@@ -342,4 +349,39 @@ fn first_body_paragraph(essay: &str) -> &str {
     let mut paragraphs = essay_paragraphs(essay);
     let first = paragraphs.next().unwrap_or_default();
     paragraphs.next().unwrap_or(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lesson() -> Lesson {
+        serde_json::from_str(include_str!("../content/writing-coach.json")).unwrap()
+    }
+
+    #[test]
+    fn paragraph_splitting_handles_single_and_blank_lines() {
+        let lesson = lesson();
+        let paragraphs: Vec<_> = essay_paragraphs(&lesson.original_essay).collect();
+        assert_eq!(paragraphs.len(), 5);
+        let single_lines = paragraphs.join("\n");
+        let blank_lines = paragraphs.join("\n\n");
+        assert_eq!(
+            essay_paragraphs(&single_lines).collect::<Vec<_>>(),
+            paragraphs
+        );
+        assert_eq!(
+            essay_paragraphs(&blank_lines).collect::<Vec<_>>(),
+            paragraphs
+        );
+        assert_eq!(first_body_paragraph(&single_lines), paragraphs[1]);
+        assert_eq!(
+            essay_paragraphs("Opening.\nStill opening.\n \nBody.").collect::<Vec<_>>(),
+            ["Opening.\nStill opening.", "Body."]
+        );
+        assert_eq!(
+            essay_paragraphs("One paragraph.").collect::<Vec<_>>(),
+            ["One paragraph."]
+        );
+    }
 }
