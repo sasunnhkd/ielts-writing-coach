@@ -13,7 +13,11 @@ use axum::{
 use coach::{Action, Lesson, Practice, Review};
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, types::Json as DbJson, PgPool};
-use std::env;
+use std::{
+    collections::HashSet,
+    env,
+    sync::{Arc, Mutex},
+};
 use uuid::Uuid;
 
 const LESSON_SLUG: &str = "band-6-8-writing";
@@ -25,6 +29,45 @@ struct App {
     pool: PgPool,
     secure_cookie: bool,
     grader: Option<Grader>,
+    assessments: AssessmentGuards,
+}
+
+type AssessmentKey = (Uuid, String);
+
+#[derive(Clone, Default)]
+struct AssessmentGuards(Arc<Mutex<HashSet<AssessmentKey>>>);
+
+struct AssessmentGuard {
+    guards: AssessmentGuards,
+    key: AssessmentKey,
+}
+
+impl AssessmentGuards {
+    fn claim(&self, id: Uuid, slug: &str) -> Result<AssessmentGuard, ApiError> {
+        let key = (id, slug.to_owned());
+        if !self
+            .0
+            .lock()
+            .expect("assessment guards")
+            .insert(key.clone())
+        {
+            return Err(ApiError(StatusCode::CONFLICT, "An assessment is already in progress for this session. Try again when it finishes.".into()));
+        }
+        Ok(AssessmentGuard {
+            guards: self.clone(),
+            key,
+        })
+    }
+}
+
+impl Drop for AssessmentGuard {
+    fn drop(&mut self) {
+        self.guards
+            .0
+            .lock()
+            .expect("assessment guards")
+            .remove(&self.key);
+    }
 }
 
 #[derive(Template)]
@@ -124,6 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             pool,
             secure_cookie: env::var("COACH_SECURE_COOKIE").is_ok_and(|value| value == "true"),
             grader: Grader::from_env()?,
+            assessments: AssessmentGuards::default(),
         });
 
     let address = env::var("COACH_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into());
@@ -288,6 +332,21 @@ async fn update_session(
             "Reload to start a writing session.".into(),
         )
     })?;
+    let original = matches!(
+        &request.action,
+        Action::SubmitOriginal { .. } | Action::AssessSaved { fresh: false }
+    );
+    let fresh = matches!(
+        &request.action,
+        Action::SubmitFresh { .. } | Action::AssessSaved { fresh: true }
+    );
+    // Claim before reading the version; hold through commit, not inside a transaction.
+    // Dropping the handler future (including cancellation) releases the claim.
+    let _assessment_guard = if original || fresh {
+        Some(app.assessments.claim(id, &slug)?)
+    } else {
+        None
+    };
     let lesson = read_lesson(&app.pool, &slug).await?;
     let (version, DbJson(mut state)): (i64, DbJson<Practice>) = sqlx::query_as(
         "SELECT version, state FROM practice_sessions WHERE id = $1 AND lesson_slug = $2",
@@ -306,14 +365,6 @@ async fn update_session(
     if request.version != version {
         return Err(version_conflict());
     }
-    let original = matches!(
-        &request.action,
-        Action::SubmitOriginal { .. } | Action::AssessSaved { fresh: false }
-    );
-    let fresh = matches!(
-        &request.action,
-        Action::SubmitFresh { .. } | Action::AssessSaved { fresh: true }
-    );
     let change = state
         .apply(request.action, &lesson)
         .map_err(|message| ApiError(StatusCode::UNPROCESSABLE_ENTITY, message))?;
@@ -428,6 +479,7 @@ mod tests {
             pool: pool.clone(),
             secure_cookie: false,
             grader: Some(assessment::tests::mock_grader().await),
+            assessments: AssessmentGuards::default(),
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -480,6 +532,128 @@ mod tests {
             saved["state"]["submission"]["assessment"]["revision"]["paragraph"],
             coach::essay_paragraphs(&essay).count()
         );
+        sqlx::query("DELETE FROM practice_sessions WHERE id = $1 AND lesson_slug = $2")
+            .bind(id)
+            .bind(LESSON_SLUG)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn assessment_claims_are_scoped_and_released_on_cancellation() {
+        let guards = AssessmentGuards::default();
+        let id = Uuid::new_v4();
+        let claim = guards.claim(id, "first").unwrap();
+        assert!(matches!(
+            guards.claim(id, "first"),
+            Err(ApiError(StatusCode::CONFLICT, _))
+        ));
+        assert!(guards.claim(id, "second").is_ok());
+        assert!(guards.claim(Uuid::new_v4(), "first").is_ok());
+        drop(claim);
+        let claim = guards.claim(id, "first").unwrap();
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _claim = claim;
+            entered.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
+        assert!(guards.claim(id, "first").is_err());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(guards.claim(id, "first").is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Writing Coach development database"]
+    async fn simultaneous_submissions_make_one_call_and_failed_or_cancelled_requests_can_retry() {
+        let pool = PgPoolOptions::new()
+            .connect(&env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let lesson = read_lesson(&pool, LESSON_SLUG).await.unwrap();
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO practice_sessions (id, lesson_slug, state) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(LESSON_SLUG)
+            .bind(DbJson(Practice::new(&lesson)))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (grader, arrived, release, calls) = assessment::tests::gated_grader().await;
+        let app = App {
+            pool: pool.clone(),
+            secure_cookie: false,
+            grader: Some(grader),
+            assessments: AssessmentGuards::default(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={id}")).unwrap(),
+        );
+        let request = || SessionAction {
+            version: 0,
+            action: Action::SubmitOriginal {
+                prompt: lesson.original_prompt.clone(),
+                essay: format!("{} Indeed.", lesson.original_essay),
+            },
+        };
+        let submit = || {
+            tokio::spawn(update_session(
+                State(app.clone()),
+                Path(LESSON_SLUG.into()),
+                headers.clone(),
+                Json(request()),
+            ))
+        };
+        let first = submit();
+        arrived.acquire().await.unwrap().forget();
+        let (second, third) = tokio::join!(submit(), submit());
+        for response in [second.unwrap(), third.unwrap()] {
+            assert!(matches!(response, Err(ApiError(StatusCode::CONFLICT, _))));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The first provider response fails. The next attempt is cancelled while grading.
+        release.add_permits(1);
+        assert!(first.await.unwrap().is_err());
+        // Exercise actual HTTP disconnect, not just aborting a handler task.
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route(
+                "/api/lessons/{slug}/session",
+                get(get_session).post(update_session),
+            )
+            .with_state(app.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let body = serde_json::json!({
+            "version": 0, "action": "submit_original",
+            "prompt": lesson.original_prompt, "essay": format!("{} Indeed.", lesson.original_essay)
+        })
+        .to_string();
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client.write_all(format!(
+            "POST /api/lessons/{LESSON_SLUG}/session HTTP/1.1\r\nHost: {address}\r\nCookie: {SESSION_COOKIE}={id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+        ).as_bytes()).await.unwrap();
+        arrived.acquire().await.unwrap().forget();
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while app.assessments.claim(id, LESSON_SLUG).is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("disconnect must release assessment guard");
+        server.abort();
+        release.add_permits(1);
+        let retry = submit();
+        arrived.acquire().await.unwrap().forget();
+        release.add_permits(1);
+        assert_eq!(retry.await.unwrap().unwrap().status(), StatusCode::OK);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
         sqlx::query("DELETE FROM practice_sessions WHERE id = $1 AND lesson_slug = $2")
             .bind(id)
             .bind(LESSON_SLUG)

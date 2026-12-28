@@ -484,4 +484,56 @@ pub(crate) mod tests {
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
+
+    pub(crate) async fn gated_grader() -> (
+        Grader,
+        Arc<Semaphore>,
+        Arc<Semaphore>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let arrived = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler = {
+            let (arrived, release, calls) = (arrived.clone(), release.clone(), calls.clone());
+            move |Json(body): Json<Value>| {
+                let (arrived, release, calls) = (arrived.clone(), release.clone(), calls.clone());
+                async move {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    arrived.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                    if call == 0 {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    let input: Value =
+                        serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+                    let quote = input["paragraphs"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap();
+                    Json(envelope(&fixture(1, quote))).into_response()
+                }
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/v1/responses", post(handler)),
+            )
+            .await
+            .unwrap();
+        });
+        (
+            Grader::new(&endpoint, "test-key".into(), DEFAULT_MODEL.into()).unwrap(),
+            arrived,
+            release,
+            calls,
+        )
+    }
 }
