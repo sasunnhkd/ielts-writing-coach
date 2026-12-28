@@ -1,4 +1,4 @@
-import { openCoach } from './api.mjs';
+import { openCoach, originalDiscardMessage, revisionDiscardMessage, confirmDiscard } from './api.mjs';
 
 const screens = [
   { nav: 'Write essay', title: 'Write your essay', intro: 'Respond to the Task 2 prompt below or explore with the sample essay.' },
@@ -19,6 +19,7 @@ const storageKey = `writing-coach-interface:${lessonSlug}`;
 const workspace = document.getElementById('workspace');
 const navigation = document.getElementById('steps');
 const resetDialog = document.getElementById('reset-dialog');
+const discardDialog = document.getElementById('discard-dialog');
 const requestError = document.getElementById('request-error');
 const requestStatus = document.getElementById('request-status');
 let state;
@@ -455,8 +456,13 @@ function updateDraft(value) {
   saveDrafts();
 }
 
-function submitEssay() {
-  if (state.screen === 0 && !document.getElementById('prompt-editor').hidden && !commitPrompt(document.getElementById('prompt-input').value)) return;
+async function submitEssay() {
+  const editingPrompt = state.screen === 0 && !document.getElementById('prompt-editor').hidden;
+  const prompt = (editingPrompt ? document.getElementById('prompt-input').value : state.prompt).trim();
+  if (editingPrompt && !prompt) {
+    commitPrompt(prompt);
+    return;
+  }
   const isFresh = state.screen === 3;
   const essay = (isFresh ? state.freshDraft : state.essay).trim();
   const count = wordCount(essay);
@@ -472,8 +478,9 @@ function submitEssay() {
     }, 'essay-error');
     return;
   }
-  const prompt = state.prompt.trim();
   const changed = state.submission?.essay !== essay || state.submission?.prompt !== prompt;
+  if (!await confirmDiscard(discardDialog, originalDiscardMessage(state, lesson, prompt, essay))) return;
+  if (editingPrompt) commitPrompt(prompt);
   changeSession('submit_original', { prompt, essay }, () => {
     pauseTimer(state.timers.original);
     if (changed) state.timers.fresh = newTimer();
@@ -528,12 +535,13 @@ function updateRevision(value) {
   saveDrafts();
 }
 
-function checkRevision() {
+async function checkRevision() {
   const revision = state.revision.trim();
   if (!revision || revision === state.submission.paragraph.trim()) {
     showError('revision-error', 'Change the paragraph before checking your revision.');
     return;
   }
+  if (!await confirmDiscard(discardDialog, revisionDiscardMessage(state, revision))) return;
   changeSession('check_revision', { revision }, () => {
     render();
     document.getElementById('revision-result-title').focus();

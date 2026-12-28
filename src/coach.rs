@@ -193,7 +193,18 @@ impl Practice {
         let sample = prompt == lesson.original_prompt && essay == lesson.original_essay;
         self.revision_started = false;
         self.drafts.revision.clear();
-        self.drafts.fresh_draft.clear();
+        let previous_fresh_prompt = self
+            .fresh_submission
+            .as_ref()
+            .map(|fresh| fresh.prompt.as_str())
+            .or_else(|| {
+                self.submission
+                    .as_ref()
+                    .map(|original| fresh_prompt(&original.prompt, lesson))
+            });
+        if previous_fresh_prompt.is_some_and(|previous| previous != fresh_prompt(&prompt, lesson)) {
+            self.drafts.fresh_draft.clear();
+        }
         self.checked_revision = None;
         self.fresh_submission = None;
         self.submission = Some(Submission {
@@ -260,14 +271,7 @@ impl Practice {
             .filter(|_| self.checked_revision.is_some())
             .ok_or("Check your revision first.")?;
         let essay = checked_essay(&essay)?;
-        let prompt = if original
-            .prompt
-            .eq_ignore_ascii_case(&lesson.transfer_prompt)
-        {
-            &lesson.alternate_prompt
-        } else {
-            &lesson.transfer_prompt
-        };
+        let prompt = fresh_prompt(&original.prompt, lesson);
         self.drafts.fresh_draft.clone_from(&essay);
         if self
             .fresh_submission
@@ -277,10 +281,10 @@ impl Practice {
             return Ok(Change::default());
         }
 
-        let sample = *prompt == lesson.transfer_prompt && essay == lesson.transfer_essay;
+        let sample = prompt == lesson.transfer_prompt && essay == lesson.transfer_essay;
         self.fresh_submission = Some(Submission {
             paragraph: first_body_paragraph(&essay).into(),
-            prompt: prompt.clone(),
+            prompt: prompt.into(),
             essay: essay.clone(),
             sample,
             assessment: None,
@@ -288,13 +292,21 @@ impl Practice {
         Ok(Change {
             attempt: Some(Attempt {
                 stage: "fresh",
-                prompt: prompt.clone(),
+                prompt: prompt.into(),
                 response: essay,
                 sample,
             }),
             review: Review::InDays(if sample { 7 } else { 1 }),
             clear_attempts: false,
         })
+    }
+}
+
+fn fresh_prompt<'a>(original_prompt: &str, lesson: &'a Lesson) -> &'a str {
+    if original_prompt.eq_ignore_ascii_case(&lesson.transfer_prompt) {
+        &lesson.alternate_prompt
+    } else {
+        &lesson.transfer_prompt
     }
 }
 
@@ -383,5 +395,77 @@ mod tests {
             essay_paragraphs("One paragraph.").collect::<Vec<_>>(),
             ["One paragraph."]
         );
+    }
+    #[test]
+    fn resubmission_keeps_fresh_draft_unless_prompt_changes() {
+        let lesson = lesson();
+        let mut practice = Practice::new(&lesson);
+        practice
+            .submit_original(
+                lesson.original_prompt.clone(),
+                lesson.original_essay.clone(),
+                &lesson,
+            )
+            .unwrap();
+        practice.revision_started = true;
+        practice.drafts.revision = lesson.example_revision.clone();
+        practice
+            .check_revision(lesson.example_revision.clone(), &lesson)
+            .unwrap();
+        practice
+            .submit_fresh(lesson.transfer_essay.clone(), &lesson)
+            .unwrap();
+        let draft = practice.drafts.fresh_draft.clone();
+
+        practice
+            .submit_original(
+                lesson.original_prompt.clone(),
+                format!("{} Indeed.", lesson.original_essay),
+                &lesson,
+            )
+            .unwrap();
+        assert_eq!(practice.drafts.fresh_draft, draft);
+        assert!(!practice.revision_started);
+        assert!(practice.drafts.revision.is_empty());
+        assert!(practice.checked_revision.is_none());
+        assert!(practice.fresh_submission.is_none());
+
+        practice
+            .submit_original(
+                lesson.transfer_prompt.clone(),
+                lesson.original_essay.clone(),
+                &lesson,
+            )
+            .unwrap();
+        assert!(practice.drafts.fresh_draft.is_empty());
+    }
+
+    #[test]
+    fn changed_revision_preserves_fresh_draft_but_invalidates_submission() {
+        let lesson = lesson();
+        let mut practice = Practice::new(&lesson);
+        practice
+            .submit_original(
+                lesson.original_prompt.clone(),
+                lesson.original_essay.clone(),
+                &lesson,
+            )
+            .unwrap();
+        practice.revision_started = true;
+        practice
+            .check_revision(lesson.example_revision.clone(), &lesson)
+            .unwrap();
+        practice
+            .submit_fresh(lesson.transfer_essay.clone(), &lesson)
+            .unwrap();
+        practice
+            .check_revision(lesson.example_revision.clone(), &lesson)
+            .unwrap();
+        assert!(practice.fresh_submission.is_some());
+        practice
+            .check_revision(format!("{} More.", lesson.example_revision), &lesson)
+            .unwrap();
+        assert!(practice.fresh_submission.is_none());
+        assert_eq!(practice.drafts.fresh_draft, lesson.transfer_essay);
     }
 }
